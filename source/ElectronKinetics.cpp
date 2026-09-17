@@ -33,6 +33,7 @@
 #include "LoKI-B/EedfUtilities.h"
 #include "LoKI-B/GridOps.h"
 #include "LoKI-B/Log.h"
+#include "LoKI-B/OperatorsNew.h"
 #include <Eigen/src/Core/BandMatrix.h>
 #include <cmath>
 
@@ -272,6 +273,166 @@ void ElectronKineticsBoltzmann::invertLinearMatrix()
 void ElectronKineticsBoltzmann::invertMatrix(Matrix &matrix)
 {
     solveEEDF(eedf,matrix,grid());
+}
+
+void ElectronKineticsBoltzmann::solveSpatialGrowthMatrixPicard()
+{
+    const double EoN = m_workingConditions->reducedFieldSI();
+
+    boltzmannMatrix = elasticMatrix + fieldMatrix * (EoN * EoN) + inelasticOperator.inelasticMatrix +
+                      ionizationOperator.ionizationMatrix + attachmentOperator.attachmentMatrix;
+
+    // NOTE: Include spatial growth operator through b vector. Iteration is required.
+    Vector eedf_cur(eedf);
+    Vector b(eedf);
+
+    double error = std::numeric_limits<double>::max();
+    double alpha_error = std::numeric_limits<double>::max();
+
+    const auto coefsCI = SI::gamma * grid().duCells().transpose() *
+                         (ionizationOperator.ionizationMatrix + attachmentOperator.attachmentMatrix);
+
+    const auto &total_cs = mixture.collision_data().totalCrossSection();
+    const auto total_cs_cells = (total_cs.head(total_cs.size() - 1) + total_cs.tail(total_cs.size() - 1)) / 2.;
+
+    const Vector D0 = grid().getCells().array() / (3. * total_cs_cells).array();
+    const Vector D0Faces = grid().getNodes().array() / (3. * total_cs).array();
+
+    // NOTE: Include spatial growth operator through its Jacobian. Iteration is required.
+    double alpha_red = experimental::compute_alpha_eff(grid(), eedf, coefsCI, D0, D0Faces, EoN);
+    Log<Message>::Notify("first alpha_eff: ", alpha_red);
+    double alpha_red_old;
+
+    // Apply normalization condition
+    // boltzmannMatrix.row(0).setZero();
+    // boltzmannMatrix(0, 0) = boltzmannMatrix(1, 1);
+
+    const auto decomp = boltzmannMatrix.partialPivLu();
+
+    unsigned iter = 0;
+    const unsigned max_iter = 100;
+
+    for (; iter < max_iter && (error > maxEedfRelError || alpha_error > 1e-9); ++iter)
+    {
+        eedf_cur = eedf;
+        alpha_red_old = alpha_red;
+
+        experimental::SpatialGrowthOperator::compute_vector(
+            grid(), eedf, total_cs, EoN, ionizationOperator.ionizationMatrix, attachmentOperator.attachmentMatrix, b);
+
+        // Apply normalization condition.
+        // b[0] = boltzmannMatrix(1, 1);
+
+        eedf = decomp.solve(b);
+        // normalizeEDF(eedf, grid());
+
+        alpha_red = experimental::compute_alpha_eff(grid(), eedf, coefsCI, D0, D0Faces, EoN);
+
+        error = maxRelDiff(eedf, eedf_cur);
+        alpha_error = std::abs(alpha_red - alpha_red_old) / alpha_red_old;
+        Log<Message>::Warning("EEDF rel error: ", error);
+        Log<Message>::Warning("alpha rel error: ", alpha_error);
+        Log<Message>::Warning("alpha: ", alpha_red);
+    }
+
+    normalizeEDF(eedf, grid());
+
+    if (iter == max_iter)
+    {
+        Log<Message>::Warning("Spatial growth routine failed to converge in ", iter, " iterations.");
+    }
+    else
+    {
+        Log<Message>::Notify("Spatial growth routine converged in ", iter, " iterations.");
+    }
+}
+
+void ElectronKineticsBoltzmann::solveSpatialGrowthMatrixNewton()
+{
+    const double EoN = m_workingConditions->reducedFieldSI();
+
+    boltzmannMatrix = elasticMatrix + fieldMatrix * (EoN * EoN) + inelasticOperator.inelasticMatrix +
+                      ionizationOperator.ionizationMatrix + attachmentOperator.attachmentMatrix;
+
+    // invertMatrix(boltzmannMatrix);
+    // normalizeEDF(eedf, grid());
+
+    // NOTE: Include spatial growth operator through b vector. Iteration is required.
+    Vector eedf_cur(eedf);
+    Vector residual(eedf);
+
+    double error = std::numeric_limits<double>::max();
+    double alpha_error = std::numeric_limits<double>::max();
+
+    const auto coefsCI = SI::gamma * grid().duCells().transpose() *
+                         (ionizationOperator.ionizationMatrix + attachmentOperator.attachmentMatrix);
+
+    const auto &total_cs = mixture.collision_data().totalCrossSection();
+    const auto total_cs_cells = (total_cs.head(total_cs.size() - 1) + total_cs.tail(total_cs.size() - 1)) / 2.;
+    Vector D0 = grid().getCells().array() / (3. * total_cs_cells).array();
+    Vector D0Faces = grid().getNodes().array() / (3. * total_cs).array();
+
+    // NOTE: Include spatial growth operator through its Jacobian. Iteration is required.
+    double alpha_red = experimental::compute_alpha_eff(grid(), eedf, coefsCI, D0, D0Faces, EoN);
+    Log<Message>::Notify("first alpha_eff: ", alpha_red);
+    double alpha_red_old;
+
+    // Apply normalization condition
+    boltzmannMatrix.row(0).setZero();
+    boltzmannMatrix(0, 0) = boltzmannMatrix(1, 1);
+
+    Matrix jacobian(grid().nCells(), grid().nCells());
+
+    unsigned iter = 0;
+    const unsigned max_iter = 100;
+
+    for (; iter < max_iter && (error > maxEedfRelError || alpha_error > 1e-9); ++iter)
+    {
+        eedf_cur = eedf;
+        alpha_red_old = alpha_red;
+
+        experimental::SpatialGrowthOperator::compute_vector(grid(), eedf, total_cs, EoN,
+                                                            ionizationOperator.ionizationMatrix,
+                                                            attachmentOperator.attachmentMatrix, residual);
+        // experimental::SpatialGrowthOperator::jacobian(
+        //     grid(), eedf, total_cs, EoN, ionizationOperator.ionizationMatrix, attachmentOperator.attachmentMatrix,
+        //     jacobian);
+        experimental::SpatialGrowthOperator::analytical_jacobian(grid(), eedf, total_cs, EoN,
+                                                                 ionizationOperator.ionizationMatrix,
+                                                                 attachmentOperator.attachmentMatrix, jacobian);
+
+        // At this point the residual contains the b vector.
+        residual = boltzmannMatrix * eedf - residual;
+        // At this point the Jacobian only contains the b Jacobian.
+        jacobian = boltzmannMatrix - jacobian;
+
+        // Apply normalization condition.
+        residual[0] = 0.;
+        jacobian.row(0).setZero();
+        jacobian(0, 0) = boltzmannMatrix(0, 0);
+
+        eedf += jacobian.partialPivLu().solve(-residual);
+        // normalizeEDF(eedf, grid());
+
+        alpha_red = experimental::compute_alpha_eff(grid(), eedf, coefsCI, D0, D0Faces, EoN);
+
+        error = maxRelDiff(eedf, eedf_cur);
+        alpha_error = std::abs(alpha_red - alpha_red_old) / alpha_red_old;
+        Log<Message>::Warning("EEDF rel error: ", error);
+        Log<Message>::Warning("alpha rel error: ", alpha_error);
+        Log<Message>::Warning("alpha: ", alpha_red);
+    }
+
+    normalizeEDF(eedf, grid());
+
+    if (iter == max_iter)
+    {
+        Log<Message>::Warning("Spatial growth routine failed to converge in ", iter, " iterations.");
+    }
+    else
+    {
+        Log<Message>::Notify("Spatial growth routine converged in ", iter, " iterations.");
+    }
 }
 
 void ElectronKineticsBoltzmann::solveSpatialGrowthMatrix()
