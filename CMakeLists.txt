@@ -215,6 +215,12 @@ else()
 	find_package(nlohmann_json 3.7.0 REQUIRED)
 endif()
 
+#Enable nlohmann/json's JSON_DIAGNOSTICS, which instructs nlohmann::json objects
+#to keep track of their parent, so sensible error messages can be produced when
+#(for example) access to an element or a type conversion fails.
+#See https://json.nlohmann.me/api/macros/json_diagnostics/
+option(LOKIB_USE_JSON_DIAGNOSTICS "-DLOKIB_USE_JSON_DIAGNOSTICS=ON|OFF: build with nlohmann/json diagnostics (JSON_DIAGNOSTICS) enabled" ON)
+
 
 # --- Eigen3 --- #
 

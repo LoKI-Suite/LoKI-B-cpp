@@ -44,6 +44,12 @@ else()
 	target_link_libraries(loki-b PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
+if(LOKIB_USE_JSON_DIAGNOSTICS)
+  target_compile_definitions(loki-b PUBLIC JSON_DIAGNOSTICS=1)
+else()
+  target_compile_definitions(loki-b PUBLIC JSON_DIAGNOSTICS=0)
+endif()
+
 if(LOKIB_USE_BUILTIN_EIGEN)
   target_include_directories(loki-b PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/eigen-3.4.0>
